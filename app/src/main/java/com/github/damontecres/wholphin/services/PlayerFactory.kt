@@ -8,6 +8,8 @@ import android.os.Handler
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences
 import androidx.media3.common.util.ExperimentalApi
@@ -24,11 +26,13 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.text.SubtitleParser
 import com.github.damontecres.wholphin.preferences.AssPlaybackMode
 import com.github.damontecres.wholphin.preferences.MediaExtensionStatus
 import com.github.damontecres.wholphin.preferences.PlaybackPreferences
 import com.github.damontecres.wholphin.preferences.PlayerBackend
 import com.github.damontecres.wholphin.services.hilt.AuthOkHttpClient
+import com.github.damontecres.wholphin.util.PgsSubtitleParser
 import com.github.damontecres.wholphin.util.mpv.MpvPlayer
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.peerless2012.ass.media.AssHandler
@@ -57,6 +61,12 @@ class PlayerFactory
         @Volatile
         var currentPlayer: Player? = null
             private set
+
+        @Volatile
+        var pgsSubtitleParserFactory: PgsSubtitleParserFactory? = null
+            private set
+
+        val httpClient: OkHttpClient get() = authOkHttpClient
 
         suspend fun createVideoPlayer(
             backend: PlayerBackend,
@@ -100,10 +110,13 @@ class PlayerFactory
                             }
                         val dataSourceFactory = DefaultDataSource.Factory(context)
                         val extractorsFactory = createExtractorsFactory()
-                        var renderersFactory: RenderersFactory =
+                        val baseRenderersFactory: DefaultRenderersFactory =
                             WholphinRenderersFactory(context, decodeAv1)
                                 .setEnableDecoderFallback(true)
                                 .setExtensionRendererMode(rendererMode)
+                        var renderersFactory: RenderersFactory = baseRenderersFactory
+                        val pgsSubtitleParserFactory = PgsSubtitleParserFactory()
+                        this@PlayerFactory.pgsSubtitleParserFactory = pgsSubtitleParserFactory
                         val mediaSourceFactory =
                             if (useLibAss) {
                                 val renderType =
@@ -114,19 +127,24 @@ class PlayerFactory
                                     }
                                 assHandler = AssHandler(renderType)
                                 val assSubtitleParserFactory = AssSubtitleParserFactory(assHandler)
-                                renderersFactory = AssRenderersFactory(assHandler, renderersFactory)
+                                renderersFactory = AssRenderersFactory(assHandler, baseRenderersFactory)
+                                val combinedParserFactory =
+                                    CombinedSubtitleParserFactory(
+                                        pgsSubtitleParserFactory,
+                                        assSubtitleParserFactory,
+                                    )
                                 DefaultMediaSourceFactory(
                                     dataSourceFactory,
                                     extractorsFactory.withAssMkvSupport(
                                         assSubtitleParserFactory,
                                         assHandler,
                                     ),
-                                ).setSubtitleParserFactory(assSubtitleParserFactory)
+                                ).setSubtitleParserFactory(combinedParserFactory)
                             } else {
                                 DefaultMediaSourceFactory(
                                     dataSourceFactory,
                                     extractorsFactory,
-                                )
+                                ).setSubtitleParserFactory(pgsSubtitleParserFactory)
                             }
                         val trackSelector = createTrackSelector()
 
@@ -296,4 +314,48 @@ class WholphinRenderersFactory(
             }
         }
     }
+
+}
+
+@UnstableApi
+class CombinedSubtitleParserFactory(
+    private val pgsParserFactory: PgsSubtitleParserFactory,
+    private val assParserFactory: AssSubtitleParserFactory,
+) : SubtitleParser.Factory {
+    override fun create(format: Format): SubtitleParser =
+        if (pgsParserFactory.supportsFormat(format)) {
+            pgsParserFactory.create(format)
+        } else {
+            assParserFactory.create(format)
+        }
+
+    override fun supportsFormat(format: Format): Boolean =
+        pgsParserFactory.supportsFormat(format) || assParserFactory.supportsFormat(format)
+
+    override fun getCueReplacementBehavior(format: Format): Int =
+        if (pgsParserFactory.supportsFormat(format)) {
+            pgsParserFactory.getCueReplacementBehavior(format)
+        } else {
+            assParserFactory.getCueReplacementBehavior(format)
+        }
+}
+
+@UnstableApi
+class PgsSubtitleParserFactory : SubtitleParser.Factory {
+    private var pendingCacheKey: String? = null
+
+    fun setPendingCacheKey(key: String?) {
+        pendingCacheKey = key
+    }
+
+    override fun create(format: Format): SubtitleParser {
+        val parser = PgsSubtitleParser()
+        pendingCacheKey?.let { parser.setCacheKey(it) }
+        pendingCacheKey = null
+        return parser
+    }
+
+    override fun supportsFormat(format: Format): Boolean = MimeTypes.APPLICATION_PGS == format.sampleMimeType
+
+    override fun getCueReplacementBehavior(format: Format): Int = Format.CUE_REPLACEMENT_BEHAVIOR_REPLACE
 }

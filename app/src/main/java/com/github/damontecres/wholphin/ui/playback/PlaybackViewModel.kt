@@ -22,6 +22,8 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.extractor.text.CuesWithTiming
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.session.MediaSession
 import coil3.imageLoader
 import coil3.request.ImageRequest
@@ -45,6 +47,7 @@ import com.github.damontecres.wholphin.services.DeviceProfileService
 import com.github.damontecres.wholphin.services.ImageUrlService
 import com.github.damontecres.wholphin.services.MusicService
 import com.github.damontecres.wholphin.services.NavigationManager
+import com.github.damontecres.wholphin.services.PgsSubtitleParserFactory
 import com.github.damontecres.wholphin.services.PlayerFactory
 import com.github.damontecres.wholphin.services.PlaylistCreationResult
 import com.github.damontecres.wholphin.services.PlaylistCreator
@@ -66,6 +69,7 @@ import com.github.damontecres.wholphin.ui.showToast
 import com.github.damontecres.wholphin.ui.toServerString
 import com.github.damontecres.wholphin.util.ExceptionHandler
 import com.github.damontecres.wholphin.util.LoadingState
+import com.github.damontecres.wholphin.util.PgsSubtitleParser
 import com.github.damontecres.wholphin.util.PlaybackItemState
 import com.github.damontecres.wholphin.util.TrackActivityPlaybackListener
 import com.github.damontecres.wholphin.util.checkForSupport
@@ -712,8 +716,86 @@ class PlaybackViewModel
 
                 val externalSubtitleCount = source.externalSubtitlesCount
 
+                // Check if external subtitle is PGS and pre-parse in background
+                val externalMediaStream = source.findExternalSubtitle(subtitleIndex)
+                val isExternalPgs =
+                    externalMediaStream?.let {
+                        val codec = it.codec?.lowercase()
+                        (codec == Codec.Subtitle.PGS || codec == Codec.Subtitle.PGSSUB)
+                    } == true
+
+                if (isExternalPgs) {
+                    val deliveryUrl = externalMediaStream?.deliveryUrl
+                    if (deliveryUrl != null) {
+                        val fullUrl = api.createUrl(deliveryUrl)
+                        val cacheKey = fullUrl
+
+                        Timber.i("WholphinPGS: Starting background pre-parse for external PGS subtitle")
+                        showToast(context, "PGS Subtitles loading...", Toast.LENGTH_SHORT)
+
+                        try {
+                            val startTimeMs = System.currentTimeMillis()
+                            // Download the .sup file bytes on IO thread
+                            val supBytes =
+                                withContext(Dispatchers.IO) {
+                                    val request =
+                                        okhttp3.Request
+                                            .Builder()
+                                            .url(fullUrl)
+                                            .build()
+                                    val pgsClient =
+                                        playerFactory.httpClient
+                                            .newBuilder()
+                                            .connectTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+                                            .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+                                            .build()
+                                    pgsClient.newCall(request).execute().use { response ->
+                                        if (!response.isSuccessful) {
+                                            throw Exception("Failed to download PGS subtitle: ${response.code}")
+                                        }
+                                        response.body?.bytes() ?: throw Exception("Empty response body")
+                                    }
+                                }
+
+                            Timber.i("WholphinPGS: Downloaded ${supBytes.size} bytes in ${System.currentTimeMillis() - startTimeMs}ms")
+
+                            // Parse with PgsSubtitleParser on IO thread
+                            val parsedCues =
+                                withContext(Dispatchers.IO) {
+                                    val parser = PgsSubtitleParser()
+                                    val allCues = mutableListOf<CuesWithTiming>()
+                                    parser.parse(
+                                        supBytes,
+                                        0,
+                                        supBytes.size,
+                                        SubtitleParser.OutputOptions.allCues(),
+                                    ) { cuesWithTiming -> allCues.add(cuesWithTiming) }
+                                    allCues
+                                }
+
+                            val parseElapsedMs = System.currentTimeMillis() - startTimeMs
+                            Timber.i("WholphinPGS: Pre-parse completed - ${parsedCues.size} cues, total elapsed=${parseElapsedMs}ms")
+
+                            // Cache the results for the parser to consume
+                            PgsSubtitleParser.cacheResults(cacheKey, parsedCues)
+
+                            // Set the cache key on the factory so the parser knows to use cached results
+                            playerFactory.pgsSubtitleParserFactory?.setPendingCacheKey(cacheKey)
+
+                            showToast(context, "PGS Subtitles loaded successfully!", Toast.LENGTH_SHORT)
+                        } catch (e: CancellationException) {
+                            Timber.w("WholphinPGS: Pre-parse cancelled")
+                            throw e
+                        } catch (e: Exception) {
+                            Timber.e(e, "WholphinPGS: Pre-parse failed")
+                            showToast(context, "PGS Subtitles loading failed!", Toast.LENGTH_SHORT)
+                            // Don't set cache key - parser will parse normally
+                        }
+                    }
+                }
+
                 val externalSubtitle =
-                    source.findExternalSubtitle(subtitleIndex)?.let {
+                    externalMediaStream?.let {
                         it.deliveryUrl?.let { deliveryUrl ->
                             var flags = 0
                             if (it.isForced) flags = flags.or(C.SELECTION_FLAG_FORCED)
@@ -722,7 +804,7 @@ class PlaybackViewModel
                                 .Builder(
                                     api.createUrl(deliveryUrl).toUri(),
                                 ).setId("e:${it.index}")
-                                .setMimeType(subtitleMimeTypes[it.codec])
+                                .setMimeType(subtitleMimeTypes[it.codec?.lowercase()])
                                 .setLanguage(it.language)
                                 .setLabel(it.title)
                                 .setSelectionFlags(flags)
